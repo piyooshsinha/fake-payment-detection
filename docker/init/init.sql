@@ -1,0 +1,7 @@
+CREATE TABLE fraud_alerts (
+    id SERIAL PRIMARY KEY,
+    account_id VARCHAR(255) NOT NULL,
+    alert_reason VARCHAR(255) NOT NULL,
+    trigger_value DOUBLE PRECISION NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
