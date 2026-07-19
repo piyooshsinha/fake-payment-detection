@@ -3,12 +3,124 @@
 Real-time fraud detection over a payment stream: Spring Boot for ingestion, Kafka for
 transport, Apache Flink for stateful stream processing, PostgreSQL for the alert store.
 
+## Architecture
+
+```mermaid
+flowchart TB
+    client["Client system"]
+
+    subgraph ingestion["payment-ingestion-service · Spring Boot"]
+        direction LR
+        authn["API key auth<br/>per-client attribution"]
+        limit["Rate limit<br/>token bucket"]
+        validate["Validate<br/>amount · currency · IP · event time"]
+        publish["Publish<br/>blocks until acks=all"]
+        authn --> limit --> validate --> publish
+    end
+
+    payments[["Kafka · payments<br/>6 partitions, keyed by account"]]
+
+    subgraph processor["payment-processor · Apache Flink"]
+        direction LR
+        parse["Parse<br/>+ validate"]
+        watermark["Assign<br/>event time"]
+        rules["3 rules<br/>sliding event-time windows"]
+        dedupe["Suppress<br/>repeat alerts"]
+        parse --> watermark --> rules --> dedupe
+    end
+
+    postgres[("PostgreSQL · fraud_alerts<br/>system of record")]
+    alertTopic[["Kafka · fraud-alerts<br/>keyed by subject"]]
+    dlq[["Kafka · payments.dlq"]]
+    downstream["Downstream consumers<br/>paging · case management"]
+
+    client -->|"HTTPS + X-API-Key"| authn
+    publish --> payments
+    payments --> parse
+    parse -.->|"unparseable or unevaluable"| dlq
+    rules -.->|"too late for its window"| dlq
+    dedupe --> postgres
+    dedupe --> alertTopic
+    alertTopic --> downstream
 ```
-  client ──HTTP──▶ payment-ingestion-service ──▶ Kafka: payments ──▶ payment-processor (Flink)
-                   validate, authenticate,                            ├─▶ Postgres: fraud_alerts
-                   block until durable                                ├─▶ Kafka: fraud-alerts
-                                                                      └─▶ Kafka: payments.dlq
+
+Postgres is the system of record; the `fraud-alerts` topic is how anything else finds out
+without polling it. Both sinks are at-least-once, so both are deduplicated on `alertKey`.
+
+### Ingestion flow
+
+The API blocks until Kafka has durably accepted the payment. A fire-and-forget publish returns
+success while the broker is unreachable and the payment sits in the producer's accumulator —
+the caller is told it was accepted and no rule ever sees it.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant A as Ingestion service
+    participant K as Kafka
+
+    C->>A: POST /api/v1/payments
+    A->>A: Authenticate, resolve client id
+    A->>A: Rate limit per client
+
+    alt Invalid input
+        A-->>C: 400 with offending fields
+    else Unknown API key
+        A-->>C: 401
+    else Accepted
+        A->>A: Stamp transactionId, event time, sourceClientId
+        A->>K: Publish, keyed by accountId
+        K-->>A: acks=all
+        alt Broker acknowledged
+            A-->>C: 202 Accepted + transactionId
+        else Timeout or rejection
+            A-->>C: 503 — not recorded, retry same transactionId
+        end
+    end
 ```
+
+### Detection flow
+
+Operator names match the Flink job graph, so a name here is greppable in the Flink UI and in
+`FraudDetectionJob`. Every operator carries an explicit `uid` so savepoints survive edits.
+
+```mermaid
+flowchart TD
+    source["payments-kafka<br/>resumes from committed offsets"]
+    parse["parse-payment"]
+    time["assign-event-time<br/>bounded out-of-orderness + idleness"]
+
+    amount["rule-amount-threshold<br/>converts to USD first"]
+    velFilter["filter-velocity-exemptions"]
+    velocity["rule-account-velocity<br/>sliding 60s / 10s"]
+    ipFilter["filter-has-ip<br/>+ IP exemptions"]
+    fanout["rule-ip-account-fanout<br/>sliding 300s / 60s"]
+
+    dlq[["payments.dlq<br/>dead-letter-unparseable · dead-letter-late"]]
+    dedupe["suppress-repeat-alerts<br/>one incident, one alert"]
+    pg[("fraud-alerts-postgres<br/>ON CONFLICT DO NOTHING")]
+    topic["fraud-alerts-kafka"]
+
+    source --> parse
+    parse --> time
+    time --> amount --> dedupe
+    time --> velFilter --> velocity --> dedupe
+    time --> ipFilter --> fanout --> dedupe
+    parse -.->|"unparseable"| dlq
+    velocity -.->|"late"| dlq
+    dedupe --> pg
+    dedupe --> topic
+```
+
+Two properties are load-bearing and easy to get wrong:
+
+- **Exemption filters sit before the windows, not after.** An exempt settlement account would
+  otherwise accumulate full window state that can never produce an alert — for a busy account
+  that is the largest state in the job.
+- **Suppression sits after the union, keyed by rule and subject.** Sliding windows mean one
+  burst matches every overlapping window it falls in; without this, a single incident pages an
+  analyst six times, and the usual result is that someone mutes the rule.
 
 ## Modules
 
@@ -33,8 +145,8 @@ Three properties are worth calling out, because each is a bug in the obvious imp
 
 - **Amounts are converted before comparison.** Comparing a raw amount against a dollar
   threshold flags ¥10,001 (about $67) as fraud, and the same mistake in reverse lets genuinely
-  large payments through. Rates live in `CurrencyConverter`; the built-in table is a static
-  snapshot and should be replaced by an FX service where accuracy matters.
+  large payments through. Rates come from a pluggable provider — see
+  [Exchange rates](#exchange-rates).
 - **Windows slide, and run on event time.** With one-minute *tumbling* windows, five payments
   at 11:59:50 and five at 12:00:10 are ten payments in twenty seconds that land in two windows
   and trigger nothing. Sliding windows see the burst wherever it falls. Event time (from the
@@ -320,8 +432,11 @@ Deliberately out of scope, and worth knowing before this goes anywhere near real
 
 - **The default FX rates are still a static snapshot.** The provider interface, caching, and
   staleness handling are in place and tested; nobody has plugged in a rate vendor.
+- **There is no machine learning here.** Detection is three hand-written rules with
+  configurable thresholds — no model is trained, scored, or served anywhere in this repo. See
+  [Where a model would attach](#where-a-model-would-attach).
 - **Rules are static thresholds.** Exemptions exist, but there is no per-merchant or
-  per-segment tuning, no scoring model, and no feedback loop from analyst dispositions.
+  per-segment tuning and no feedback loop from analyst dispositions.
 - **Auth is a shared secret per client.** Attribution and per-client limits work, but there is
   no rotation workflow, expiry, or audit trail. Real deployments should authenticate at the
   gateway.
@@ -332,3 +447,30 @@ Deliberately out of scope, and worth knowing before this goes anywhere near real
   land in the DLQ rather than break the job, which is the next best thing.
 - **Single-broker, single-node infrastructure.** The compose stack is laptop-sized; production
   needs replication factor 3, `min.insync.replicas=2`, and durable checkpoint storage.
+
+## Where a model would attach
+
+Rules and models are complements, not alternatives: rules catch what you can articulate, a
+model catches what you cannot, and rules stay as the explainable floor and the fallback for
+when the model is unavailable. If one is added, the seam is the union point in the
+[detection flow](#detection-flow) — a scoring operator alongside the three rules, emitting the
+same `FraudAlert` through the same deduplicator and sinks, so idempotency, suppression, and
+routing come for free.
+
+What that needs, in rough order of difficulty:
+
+1. **Labels.** Confirmed fraud and confirmed legitimate outcomes, joined back to payments.
+   Chargebacks arrive weeks later, so the label set lags the traffic and the join is the real
+   engineering. Nothing in this repo captures dispositions today — that is the actual blocker,
+   and no amount of modelling work substitutes for it.
+2. **Features with a point-in-time guarantee.** The window aggregates the rules already compute
+   are reasonable features, but they must be reconstructed *as of the payment's event time*,
+   not as of now, or the model trains on information it will not have at serving time.
+3. **Serving.** Either a model embedded in the job for latency, or an async scoring service
+   with a strict timeout and a rules-only fallback path. Both need the model version recorded
+   on every alert.
+4. **Monitoring.** Score distribution drift, feature drift, and precision measured against the
+   labels from step 1 — a model nobody is measuring is a rule with worse explainability.
+
+Skipping straight to step 3 is the common failure. Without labels there is nothing to train
+and no way to know whether the model beats the thresholds already in place.
