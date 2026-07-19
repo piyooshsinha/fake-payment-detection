@@ -6,30 +6,57 @@
 
     <groupId>com.fake.payment</groupId>
     <artifactId>payment-processor</artifactId>
-    <version>1.0-SNAPSHOT</version>
+    <version>1.0.0-SNAPSHOT</version>
 
     <properties>
-        <maven.compiler.source>17</maven.compiler.source>
-        <maven.compiler.target>17</maven.compiler.target>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.compiler.release>17</maven.compiler.release>
         <flink.version>1.18.1</flink.version>
-        <target.java.version>17</target.java.version>
-        <scala.binary.version>2.12</scala.binary.version>
         <log4j.version>2.20.0</log4j.version>
+        <junit.version>5.10.2</junit.version>
+        <lombok.version>1.18.46</lombok.version>
+        <!--
+          Flink core is provided by the cluster and must NOT be in the fat jar. Running the job
+          from the command line needs the same classes on the classpath, so the scope is a
+          property that the `dev` profile below flips to `compile`.
+        -->
+        <flink.scope>provided</flink.scope>
     </properties>
 
     <dependencies>
+        <dependency>
+            <groupId>com.fake.payment</groupId>
+            <artifactId>payment-common</artifactId>
+            <version>1.0.0-SNAPSHOT</version>
+        </dependency>
+
         <!-- Apache Flink dependencies -->
         <dependency>
             <groupId>org.apache.flink</groupId>
             <artifactId>flink-streaming-java</artifactId>
             <version>${flink.version}</version>
-            <scope>provided</scope>
+            <scope>${flink.scope}</scope>
         </dependency>
         <dependency>
             <groupId>org.apache.flink</groupId>
             <artifactId>flink-clients</artifactId>
             <version>${flink.version}</version>
-            <scope>provided</scope>
+            <scope>${flink.scope}</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-runtime-web</artifactId>
+            <version>${flink.version}</version>
+            <scope>${flink.scope}</scope>
+        </dependency>
+
+        <!-- DeliveryGuarantee and the connector base classes. Shipped inside flink-dist, so it
+             follows the same scope as the rest of the runtime. -->
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-connector-base</artifactId>
+            <version>${flink.version}</version>
+            <scope>${flink.scope}</scope>
         </dependency>
 
         <!-- Flink Kafka Connector -->
@@ -45,12 +72,12 @@
             <artifactId>flink-connector-jdbc</artifactId>
             <version>3.1.2-1.18</version>
         </dependency>
-        
+
         <!-- PostgreSQL Driver -->
         <dependency>
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
-            <version>42.6.0</version>
+            <version>42.7.3</version>
         </dependency>
 
         <!-- JSON parsing -->
@@ -65,26 +92,79 @@
             <groupId>org.apache.logging.log4j</groupId>
             <artifactId>log4j-slf4j-impl</artifactId>
             <version>${log4j.version}</version>
+            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.apache.logging.log4j</groupId>
             <artifactId>log4j-api</artifactId>
             <version>${log4j.version}</version>
+            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.apache.logging.log4j</groupId>
             <artifactId>log4j-core</artifactId>
             <version>${log4j.version}</version>
+            <scope>runtime</scope>
         </dependency>
-        
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+            <version>1.7.36</version>
+            <!-- Supplied by flink-dist on a cluster, so it tracks the runtime scope: pinned to
+                 provided it is missing from the exec:java classpath. -->
+            <scope>${flink.scope}</scope>
+        </dependency>
+
         <!-- Lombok -->
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>
-            <version>1.18.30</version>
+            <version>${lombok.version}</version>
             <scope>provided</scope>
         </dependency>
+
+        <!-- Test -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-test-utils</artifactId>
+            <version>${flink.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-streaming-java</artifactId>
+            <version>${flink.version}</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-runtime</artifactId>
+            <version>${flink.version}</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
+
+    <profiles>
+        <!--
+          `mvn -Pdev exec:java` runs the job in-process with a local Flink runtime. Without
+          this profile the runtime classes are `provided` and the job dies with
+          NoClassDefFoundError on StreamExecutionEnvironment.
+        -->
+        <profile>
+            <id>dev</id>
+            <properties>
+                <flink.scope>compile</flink.scope>
+            </properties>
+        </profile>
+    </profiles>
 
     <build>
         <plugins>
@@ -94,11 +174,64 @@
                 <artifactId>maven-compiler-plugin</artifactId>
                 <version>3.11.0</version>
                 <configuration>
-                    <source>${target.java.version}</source>
-                    <target>${target.java.version}</target>
+                    <!-- JDK 23+ ignores annotation processors on the classpath, and Lombok
+                         then silently generates nothing. -->
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                            <version>${lombok.version}</version>
+                        </path>
+                    </annotationProcessorPaths>
                 </configuration>
             </plugin>
-            
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.2.5</version>
+                <configuration>
+                    <!-- Flink's runtime reaches into JDK internals; the MiniCluster tests need
+                         these opened on JDK 17. -->
+                    <argLine>
+                        --add-opens=java.base/java.util=ALL-UNNAMED
+                        --add-opens=java.base/java.lang=ALL-UNNAMED
+                        --add-opens=java.base/java.lang.invoke=ALL-UNNAMED
+                        --add-opens=java.base/java.nio=ALL-UNNAMED
+                        --add-opens=java.base/sun.nio.ch=ALL-UNNAMED
+                    </argLine>
+                </configuration>
+            </plugin>
+
+            <!--
+              `mvn -Pdev exec:exec` runs the job locally. exec:exec forks a JVM rather than
+              running inside Maven's: exec:java loads user code through an isolated
+              classloader that Flink's JobMaster cannot see, and job submission dies with
+              ClassNotFoundException on Flink's own classes.
+
+              Configuration in dev comes from the environment (see .env). The cluster path
+              passes command-line flags to `flink run` instead.
+            -->
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>3.2.0</version>
+                <configuration>
+                    <executable>java</executable>
+                    <arguments>
+                        <argument>-classpath</argument>
+                        <classpath/>
+                        <!-- Flink's memory management reaches into JDK internals. -->
+                        <argument>--add-opens=java.base/java.util=ALL-UNNAMED</argument>
+                        <argument>--add-opens=java.base/java.lang=ALL-UNNAMED</argument>
+                        <argument>--add-opens=java.base/java.lang.invoke=ALL-UNNAMED</argument>
+                        <argument>--add-opens=java.base/java.nio=ALL-UNNAMED</argument>
+                        <argument>--add-opens=java.base/sun.nio.ch=ALL-UNNAMED</argument>
+                        <argument>com.fake.payment.processor.FraudDetectionJob</argument>
+                    </arguments>
+                </configuration>
+            </plugin>
+
             <!-- Shade Plugin to build a fat jar for Flink -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -126,10 +259,12 @@
                                         <exclude>META-INF/*.SF</exclude>
                                         <exclude>META-INF/*.DSA</exclude>
                                         <exclude>META-INF/*.RSA</exclude>
+                                        <exclude>module-info.class</exclude>
                                     </excludes>
                                 </filter>
                             </filters>
                             <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <mainClass>com.fake.payment.processor.FraudDetectionJob</mainClass>
                                 </transformer>

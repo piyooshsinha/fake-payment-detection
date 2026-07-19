@@ -1,96 +1,243 @@
 package com.fake.payment.processor;
 
+import com.fake.payment.common.CurrencyConverter;
+import com.fake.payment.common.Payment;
+import com.fake.payment.processor.alerts.AlertDeduplicator;
+import com.fake.payment.processor.alerts.FraudAlertJdbcSink;
+import com.fake.payment.processor.alerts.FraudAlertKafkaSerializer;
+import com.fake.payment.processor.config.JobConfig;
 import com.fake.payment.processor.model.FraudAlert;
-import com.fake.payment.processor.model.Payment;
-import com.fake.payment.processor.rules.AmountRuleFilterFunction;
-import com.fake.payment.processor.rules.VelocityRuleProcessWindowFunction;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fake.payment.processor.parse.ParsePaymentFunction;
+import com.fake.payment.processor.parse.PaymentToDeadLetterJson;
+import com.fake.payment.processor.model.Rules;
+import com.fake.payment.processor.rules.AmountRule;
+import com.fake.payment.processor.rules.ExemptionPolicy;
+import com.fake.payment.processor.rules.IpFanoutRule;
+import com.fake.payment.processor.rules.VelocityRule;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
-import org.apache.flink.api.common.functions.MapFunction;
 import org.apache.flink.api.common.serialization.SimpleStringSchema;
-import org.apache.flink.connector.jdbc.JdbcConnectionOptions;
-import org.apache.flink.connector.jdbc.JdbcExecutionOptions;
-import org.apache.flink.connector.jdbc.JdbcSink;
+import org.apache.flink.configuration.CheckpointingOptions;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.connector.base.DeliveryGuarantee;
+import org.apache.flink.connector.kafka.sink.KafkaRecordSerializationSchema;
+import org.apache.flink.connector.kafka.sink.KafkaSink;
 import org.apache.flink.connector.kafka.source.KafkaSource;
 import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsInitializer;
 import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
+import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
-import org.apache.flink.streaming.api.windowing.assigners.TumblingProcessingTimeWindows;
+import org.apache.flink.streaming.api.windowing.assigners.SlidingEventTimeWindows;
 import org.apache.flink.streaming.api.windowing.time.Time;
+import org.apache.flink.util.OutputTag;
+import org.apache.kafka.clients.consumer.OffsetResetStrategy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-import java.sql.Timestamp;
+import java.time.Duration;
 
+/**
+ * Reads payments from Kafka, applies the fraud rules, and writes findings to Postgres.
+ *
+ * <p>Operator names and uids are set explicitly throughout. Flink derives state handles from
+ * uids; without them, any edit to the job graph invalidates existing savepoints and the job
+ * can only be restarted by discarding its state — which for windowed rules means losing every
+ * in-flight detection.
+ */
 public class FraudDetectionJob {
 
-    private static final ObjectMapper mapper = new ObjectMapper();
+    private static final Logger log = LoggerFactory.getLogger(FraudDetectionJob.class);
+
+    /** Payments that arrived after their window had already been emitted. */
+    static final OutputTag<Payment> LATE_PAYMENTS = new OutputTag<>("late-payments") {
+    };
 
     public static void main(String[] args) throws Exception {
-        final StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+        JobConfig config = JobConfig.from(args);
+        log.info("Starting fraud detection with {}", config);
 
-        KafkaSource<String> source = KafkaSource.<String>builder()
-                .setBootstrapServers("localhost:9092")
-                .setTopics("payments")
-                .setGroupId("fraud-detector-group")
-                .setStartingOffsets(OffsetsInitializer.latest())
-                .setValueOnlyDeserializer(new SimpleStringSchema())
-                .build();
-
-        DataStream<String> kafkaStream = env.fromSource(source, WatermarkStrategy.noWatermarks(), "Kafka Source");
-
-        DataStream<Payment> payments = kafkaStream.map(new MapFunction<String, Payment>() {
-            @Override
-            public Payment map(String value) throws Exception {
-                return mapper.readValue(value, Payment.class);
-            }
-        });
-
-        // Rule 1: High Amount (Stateless)
-        DataStream<FraudAlert> highAmountAlerts = payments
-                .filter(new AmountRuleFilterFunction(10000.0))
-                .map(new MapFunction<Payment, FraudAlert>() {
-                    @Override
-                    public FraudAlert map(Payment payment) {
-                        return new FraudAlert(
-                                payment.getAccountId(),
-                                "High Amount Threshold Exceeded",
-                                payment.getAmount(),
-                                new Timestamp(System.currentTimeMillis())
-                        );
-                    }
-                });
-
-        // Rule 2: High Velocity (Stateful Windowing)
-        // > 5 transactions in 1 minute per account
-        DataStream<FraudAlert> highVelocityAlerts = payments
-                .keyBy(Payment::getAccountId)
-                .window(TumblingProcessingTimeWindows.of(Time.minutes(1)))
-                .process(new VelocityRuleProcessWindowFunction(5));
-
-        // Union alerts
-        DataStream<FraudAlert> allAlerts = highAmountAlerts.union(highVelocityAlerts);
-
-        // Sink to PostgreSQL
-        allAlerts.addSink(JdbcSink.sink(
-                "INSERT INTO fraud_alerts (account_id, alert_reason, trigger_value, created_at) VALUES (?, ?, ?, ?)",
-                (statement, alert) -> {
-                    statement.setString(1, alert.getAccountId());
-                    statement.setString(2, alert.getAlertReason());
-                    statement.setDouble(3, alert.getTriggerValue());
-                    statement.setTimestamp(4, alert.getCreatedAt());
-                },
-                JdbcExecutionOptions.builder()
-                        .withBatchSize(1000)
-                        .withBatchIntervalMs(200)
-                        .withMaxRetries(5)
-                        .build(),
-                new JdbcConnectionOptions.JdbcConnectionOptionsBuilder()
-                        .withUrl("jdbc:postgresql://localhost:5432/fraud_db")
-                        .withDriverName("org.postgresql.Driver")
-                        .withUsername("fraud_user")
-                        .withPassword("fraud_password")
-                        .build()
-        ));
-
+        StreamExecutionEnvironment env = createEnvironment(config);
+        buildPipeline(env, config, CurrencyConverter.withDefaultRates());
         env.execute("Fake Payment Detection Job");
+    }
+
+    private static StreamExecutionEnvironment createEnvironment(JobConfig config) {
+        Configuration conf = new Configuration();
+        // Restart on failure with backoff instead of dying: a transient Kafka or Postgres
+        // outage should not require an operator to resubmit the job. Set by config key rather
+        // than the typed ConfigOptions, whose value types have shifted across Flink releases.
+        conf.setString("restart-strategy.type", "exponential-delay");
+        conf.setString("restart-strategy.exponential-delay.initial-backoff", "1 s");
+        conf.setString("restart-strategy.exponential-delay.max-backoff", "2 min");
+        conf.setString("restart-strategy.exponential-delay.backoff-multiplier", "2.0");
+        conf.setString("restart-strategy.exponential-delay.reset-backoff-threshold", "10 min");
+        conf.set(CheckpointingOptions.CHECKPOINTS_DIRECTORY, config.checkpointDir());
+
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment(conf);
+        env.setParallelism(config.parallelism());
+
+        // Without checkpointing there is no consistent state to restart from and Kafka offsets
+        // are never committed on a schedule the job can recover to: a crash silently loses
+        // every payment that arrived while the job was down.
+        env.enableCheckpointing(config.checkpointIntervalMs());
+        CheckpointConfig checkpoints = env.getCheckpointConfig();
+        checkpoints.setMinPauseBetweenCheckpoints(config.checkpointIntervalMs() / 2);
+        checkpoints.setCheckpointTimeout(Duration.ofMinutes(5).toMillis());
+        checkpoints.setMaxConcurrentCheckpoints(1);
+        checkpoints.setTolerableCheckpointFailureNumber(3);
+        checkpoints.setExternalizedCheckpointCleanup(
+                CheckpointConfig.ExternalizedCheckpointCleanup.RETAIN_ON_CANCELLATION);
+        return env;
+    }
+
+    /** Package-private so tests can build the same graph against their own sources and sinks. */
+    static void buildPipeline(StreamExecutionEnvironment env, JobConfig config, CurrencyConverter converter) {
+        DataStream<String> raw = env.fromSource(
+                        buildSource(config), WatermarkStrategy.noWatermarks(), "payments-kafka")
+                .uid("payments-kafka-source");
+
+        DataStream<FraudAlert> alerts = detect(raw, config, converter, buildDeadLetterSink(config));
+
+        alerts.addSink(FraudAlertJdbcSink.create(config))
+                .name("fraud-alerts-postgres")
+                .uid("fraud-alerts-postgres-sink");
+
+        if (config.publishAlertsToKafka()) {
+            alerts.sinkTo(buildAlertSink(config))
+                    .name("fraud-alerts-kafka")
+                    .uid("fraud-alerts-kafka-sink");
+        }
+    }
+
+    /**
+     * The detection graph itself, independent of where records come from or go — which is what
+     * makes it testable without a broker.
+     */
+    public static DataStream<FraudAlert> detect(DataStream<String> raw,
+                                                JobConfig config,
+                                                CurrencyConverter converter,
+                                                KafkaSink<String> deadLetterSink) {
+
+        SingleOutputStreamOperator<Payment> parsed = raw
+                .process(new ParsePaymentFunction(converter))
+                .name("parse-payment")
+                .uid("parse-payment");
+
+        if (deadLetterSink != null) {
+            parsed.getSideOutput(ParsePaymentFunction.DEAD_LETTER)
+                    .sinkTo(deadLetterSink)
+                    .name("dead-letter-unparseable")
+                    .uid("dead-letter-unparseable");
+        }
+
+        // Event time, not processing time: with processing time the same replayed input
+        // produces different alerts on every run, and a consumer lag spike silently rewrites
+        // which payments count as "within a minute of each other".
+        DataStream<Payment> payments = parsed
+                .assignTimestampsAndWatermarks(WatermarkStrategy
+                        .<Payment>forBoundedOutOfOrderness(config.maxOutOfOrderness())
+                        .withTimestampAssigner((payment, recordTimestamp) -> payment.getTimestamp())
+                        // Without this, one idle partition holds the watermark back and no
+                        // window ever fires.
+                        .withIdleness(Duration.ofMinutes(1)))
+                .name("assign-event-time")
+                .uid("assign-event-time");
+
+        ExemptionPolicy exemptions = config.exemptions();
+
+        DataStream<FraudAlert> amountAlerts = payments
+                .process(new AmountRule(config.amountThresholdBaseCurrency(), converter, exemptions))
+                .name("rule-amount-threshold")
+                .uid("rule-amount-threshold");
+
+        SingleOutputStreamOperator<FraudAlert> velocityAlerts = payments
+                // Filtered before the window rather than at alert time: an exempt settlement
+                // account would otherwise keep full window state that can never produce an
+                // alert, which for a busy account is the largest state in the job.
+                .filter(payment -> !exemptions.isExempt(
+                        Rules.ACCOUNT_VELOCITY, Rules.SUBJECT_ACCOUNT, payment.getAccountId()))
+                .name("filter-velocity-exemptions")
+                .uid("filter-velocity-exemptions")
+                .keyBy(Payment::getAccountId)
+                .window(SlidingEventTimeWindows.of(
+                        toFlinkTime(config.velocityWindow()), toFlinkTime(config.velocitySlide())))
+                .allowedLateness(toFlinkTime(config.allowedLateness()))
+                .sideOutputLateData(LATE_PAYMENTS)
+                .aggregate(new VelocityRule.CountAggregate(converter),
+                        new VelocityRule.AlertWindowFunction(config.velocityMaxTransactions()))
+                .name("rule-account-velocity")
+                .uid("rule-account-velocity");
+
+        SingleOutputStreamOperator<FraudAlert> ipFanoutAlerts = payments
+                // A null key would fail at keyBy, and a payment without a source address
+                // simply has nothing for this rule to correlate on.
+                .filter(payment -> payment.getIpAddress() != null && !payment.getIpAddress().isBlank()
+                        && !exemptions.isExempt(
+                                Rules.IP_ACCOUNT_FANOUT, Rules.SUBJECT_IP, payment.getIpAddress()))
+                .name("filter-has-ip")
+                .uid("filter-has-ip")
+                .keyBy(Payment::getIpAddress)
+                .window(SlidingEventTimeWindows.of(
+                        toFlinkTime(config.ipFanoutWindow()), toFlinkTime(config.ipFanoutSlide())))
+                .allowedLateness(toFlinkTime(config.allowedLateness()))
+                .aggregate(new IpFanoutRule.DistinctAccountsAggregate(),
+                        new IpFanoutRule.AlertWindowFunction(config.ipFanoutMaxAccounts()))
+                .name("rule-ip-account-fanout")
+                .uid("rule-ip-account-fanout");
+
+        if (deadLetterSink != null) {
+            // Payments dropped for lateness are evidence of an upstream problem. Silently
+            // discarding them is how a broken producer clock goes unnoticed for a week.
+            velocityAlerts.getSideOutput(LATE_PAYMENTS)
+                    .map(new PaymentToDeadLetterJson("LATE"))
+                    .name("late-payment-envelope")
+                    .uid("late-payment-envelope")
+                    .sinkTo(deadLetterSink)
+                    .name("dead-letter-late")
+                    .uid("dead-letter-late");
+        }
+
+        return amountAlerts.union(velocityAlerts, ipFanoutAlerts)
+                .keyBy(FraudAlert::suppressionKey)
+                .process(new AlertDeduplicator(config.alertStateTtl()))
+                .name("suppress-repeat-alerts")
+                .uid("suppress-repeat-alerts");
+    }
+
+    private static KafkaSource<String> buildSource(JobConfig config) {
+        return KafkaSource.<String>builder()
+                .setBootstrapServers(config.kafkaBootstrapServers())
+                .setTopics(config.paymentsTopic())
+                .setGroupId(config.consumerGroupId())
+                // Resume where this consumer group left off, and only fall back to the start
+                // of the topic on a first run. `latest()` silently drops everything that
+                // arrived while the job was restarting.
+                .setStartingOffsets(OffsetsInitializer.committedOffsets(OffsetResetStrategy.EARLIEST))
+                .setValueOnlyDeserializer(new SimpleStringSchema())
+                .setProperty("partition.discovery.interval.ms", "60000")
+                .build();
+    }
+
+    private static KafkaSink<FraudAlert> buildAlertSink(JobConfig config) {
+        return KafkaSink.<FraudAlert>builder()
+                .setBootstrapServers(config.kafkaBootstrapServers())
+                .setRecordSerializer(new FraudAlertKafkaSerializer(config.alertsTopic()))
+                .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
+                .build();
+    }
+
+    private static KafkaSink<String> buildDeadLetterSink(JobConfig config) {
+        return KafkaSink.<String>builder()
+                .setBootstrapServers(config.kafkaBootstrapServers())
+                .setRecordSerializer(KafkaRecordSerializationSchema.builder()
+                        .setTopic(config.deadLetterTopic())
+                        .setValueSerializationSchema(new SimpleStringSchema())
+                        .build())
+                .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
+                .build();
+    }
+
+    private static Time toFlinkTime(Duration duration) {
+        return Time.milliseconds(duration.toMillis());
     }
 }

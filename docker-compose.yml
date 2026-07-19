@@ -1,4 +1,9 @@
-version: '3.8'
+# Local development stack. Single-broker Kafka and a single Postgres — sized for a laptop,
+# not for production, where both would be replicated and the replication factors below would
+# be at least 3.
+#
+# Credentials come from the environment (see .env.example); nothing here has a default
+# password baked in.
 
 services:
   zookeeper:
@@ -8,13 +13,25 @@ services:
       ZOOKEEPER_TICK_TIME: 2000
     ports:
       - "2181:2181"
+    healthcheck:
+      # srvr rather than the more familiar ruok: ruok is not in this image's four-letter
+      # command whitelist, and a blocked command returns a message rather than failing, so the
+      # check would hang unhealthy forever with no useful output.
+      test: ["CMD-SHELL", "echo srvr | nc -w 2 localhost 2181 | grep -q Zookeeper"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-logs:/var/lib/zookeeper/log
 
   kafka:
     image: confluentinc/cp-kafka:7.5.0
     depends_on:
-      - zookeeper
+      zookeeper:
+        condition: service_healthy
     ports:
-      - "9092:9092"
+      - "${KAFKA_PORT:-9092}:9092"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
@@ -22,14 +39,66 @@ services:
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Topics are created explicitly by kafka-init below, with a partition count chosen on
+      # purpose. Auto-creation gives one partition, which caps the Flink job at parallelism 1
+      # no matter what it is configured with.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    # One invocation per line: line continuations inside a YAML block scalar are fragile and
+    # fail by creating topics with default settings rather than by erroring.
+    command:
+      - |
+        set -euo pipefail
+        BROKER=kafka:29092
+        # payments: 6 partitions so the Flink job can scale; a week of retention for replay.
+        kafka-topics --bootstrap-server $$BROKER --create --if-not-exists --topic payments --partitions 6 --replication-factor 1 --config retention.ms=604800000
+        # dead letters: kept twice as long, because nobody looks at them for a while.
+        kafka-topics --bootstrap-server $$BROKER --create --if-not-exists --topic payments.dlq --partitions 3 --replication-factor 1 --config retention.ms=1209600000
+        # alerts: 30 days, enough for a downstream consumer to rebuild from the log.
+        kafka-topics --bootstrap-server $$BROKER --create --if-not-exists --topic fraud-alerts --partitions 3 --replication-factor 1 --config retention.ms=2592000000
+        echo 'topics ready:'
+        kafka-topics --bootstrap-server $$BROKER --list
+    restart: on-failure
 
   postgres:
     image: postgres:15
     environment:
-      POSTGRES_USER: fraud_user
-      POSTGRES_PASSWORD: fraud_password
-      POSTGRES_DB: fraud_db
+      POSTGRES_USER: ${DB_USERNAME:?set DB_USERNAME in .env}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      POSTGRES_DB: ${DB_NAME:-fraud_db}
     ports:
-      - "5432:5432"
+      # Host port is configurable: a developer machine with its own Postgres on 5432 shadows
+      # the container silently, and the only symptom is the job failing to authenticate
+      # against a database that looks like it is running.
+      - "${DB_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     volumes:
-      - ./docker/init/init.sql:/docker-entrypoint-initdb.d/init.sql
+      # Named volume: without it every `docker compose down` silently discarded the alert
+      # history along with the container.
+      - postgres-data:/var/lib/postgresql/data
+      - ./docker/init/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+
+volumes:
+  postgres-data:
+  kafka-data:
+  zookeeper-data:
+  zookeeper-logs:
