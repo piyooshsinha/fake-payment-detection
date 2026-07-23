@@ -53,6 +53,9 @@ class FraudDetectionPipelineTest {
     private static JobConfig config() {
         Map<String, String> params = new HashMap<>();
         params.put("jdbc.password", "unused-in-this-test");
+        // These tests assert exact rule-alert counts; the ML branch has its own test
+        // (MlRiskPipelineTest), so keep it out of the way here.
+        params.put("ml.enabled", "false");
         params.put("rule.amount.threshold", "10000");
         params.put("rule.velocity.max-transactions", "5");
         params.put("rule.velocity.window-seconds", "60");

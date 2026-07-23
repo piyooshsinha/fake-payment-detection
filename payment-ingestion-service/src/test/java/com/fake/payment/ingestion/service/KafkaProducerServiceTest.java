@@ -50,7 +50,7 @@ class KafkaProducerServiceTest {
         return new KafkaProducerService(
                 kafkaTemplate,
                 new ObjectMapper(),
-                new PublisherProperties(TOPIC, timeoutMs),
+                new PublisherProperties(TOPIC, "alert-dispositions", timeoutMs),
                 new SimpleMeterRegistry(),
                 clock);
     }

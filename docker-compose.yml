@@ -71,6 +71,9 @@ services:
         kafka-topics --bootstrap-server $$BROKER --create --if-not-exists --topic payments.dlq --partitions 3 --replication-factor 1 --config retention.ms=1209600000
         # alerts: 30 days, enough for a downstream consumer to rebuild from the log.
         kafka-topics --bootstrap-server $$BROKER --create --if-not-exists --topic fraud-alerts --partitions 3 --replication-factor 1 --config retention.ms=2592000000
+        # dispositions (labels): keyed by alert, compacted so the latest verdict per alert
+        # survives indefinitely — the label set must not age out from under a future retrain.
+        kafka-topics --bootstrap-server $$BROKER --create --if-not-exists --topic alert-dispositions --partitions 3 --replication-factor 1 --config cleanup.policy=compact
         echo 'topics ready:'
         kafka-topics --bootstrap-server $$BROKER --list
     restart: on-failure

@@ -24,15 +24,15 @@ flowchart TB
         direction LR
         parse["Parse<br/>+ validate"]
         watermark["Assign<br/>event time"]
-        rules["3 rules<br/>sliding event-time windows"]
+        rules["3 rules + ML scorer<br/>windows · online model"]
         dedupe["Suppress<br/>repeat alerts"]
         parse --> watermark --> rules --> dedupe
     end
 
-    postgres[("PostgreSQL · fraud_alerts<br/>system of record")]
+    postgres[("PostgreSQL<br/>fraud_alerts · dispositions")]
     alertTopic[["Kafka · fraud-alerts<br/>keyed by subject"]]
     dlq[["Kafka · payments.dlq"]]
-    downstream["Downstream consumers<br/>paging · case management"]
+    downstream["Analyst / case management"]
 
     client -->|"HTTPS + X-API-Key"| authn
     publish --> payments
@@ -42,10 +42,22 @@ flowchart TB
     dedupe --> postgres
     dedupe --> alertTopic
     alertTopic --> downstream
+
+    %% The label loop: analysts judge alerts, verdicts flow back as training labels.
+    downstream -->|"verdict"| dispositionApi["POST /api/v1/dispositions"]
+    dispositionApi --> dispTopic[["Kafka · alert-dispositions"]]
+    dispTopic --> processor
+    processor -.->|"dispositions table"| postgres
+    postgres -.->|"training_examples view"| training["scripts/train_model.py"]
+    training -.->|"model.properties"| rules
 ```
 
 Postgres is the system of record; the `fraud-alerts` topic is how anything else finds out
-without polling it. Both sinks are at-least-once, so both are deduplicated on `alertKey`.
+without polling it. Both alert sinks are at-least-once, so both are deduplicated on `alertKey`.
+
+The dashed path is the ML feedback loop: an analyst's verdict on an alert becomes a label, the
+label joins that alert's stored features into a training example, and a retrained model scores
+future payments. It runs continuously and needs no code change — only new labels.
 
 ### Ingestion flow
 
@@ -96,6 +108,9 @@ flowchart TD
     velocity["rule-account-velocity<br/>sliding 60s / 10s"]
     ipFilter["filter-has-ip<br/>+ IP exemptions"]
     fanout["rule-ip-account-fanout<br/>sliding 300s / 60s"]
+    mlFilter["filter-ml-exemptions"]
+    mlFeatures["ml-feature-extraction<br/>per-account baseline in state"]
+    mlScore["rule-ml-risk-score<br/>scorer ≥ threshold"]
 
     dlq[["payments.dlq<br/>dead-letter-unparseable · dead-letter-late"]]
     dedupe["suppress-repeat-alerts<br/>one incident, one alert"]
@@ -107,17 +122,21 @@ flowchart TD
     time --> amount --> dedupe
     time --> velFilter --> velocity --> dedupe
     time --> ipFilter --> fanout --> dedupe
+    time --> mlFilter --> mlFeatures --> mlScore --> dedupe
     parse -.->|"unparseable"| dlq
     velocity -.->|"late"| dlq
     dedupe --> pg
     dedupe --> topic
 ```
 
-Two properties are load-bearing and easy to get wrong:
+Three properties are load-bearing and easy to get wrong:
 
-- **Exemption filters sit before the windows, not after.** An exempt settlement account would
-  otherwise accumulate full window state that can never produce an alert — for a busy account
-  that is the largest state in the job.
+- **Exemption filters sit before the windows and the ML state, not after.** An exempt settlement
+  account would otherwise accumulate full window and baseline state that can never produce an
+  alert — for a busy account that is the largest state in the job.
+- **The ML branch is just another producer into the same union.** Feature extraction is keyed
+  and stateful; scoring is a stateless step after it, so the model swaps without touching state,
+  and its alert flows through the same suppression and sinks as the rules.
 - **Suppression sits after the union, keyed by rule and subject.** Sliding windows mean one
   burst matches every overlapping window it falls in; without this, a single incident pages an
   analyst six times, and the usual result is that someone mutes the rule.
@@ -137,9 +156,13 @@ Two properties are load-bearing and easy to get wrong:
 | `AMOUNT_THRESHOLD` | A single payment exceeds the threshold **after conversion to USD**. | > $10,000 |
 | `ACCOUNT_VELOCITY` | One account makes more than N payments inside a sliding window. | > 5 per minute |
 | `IP_ACCOUNT_FANOUT` | More than N distinct accounts pay from one address inside a sliding window. | > 3 per 5 minutes |
+| `ML_RISK_SCORE` | A payment's risk score exceeds the alert threshold. | score > 0.5 |
 
-Everything in the table is configurable — see [Configuration](#configuration). Subjects can be
-exempted per rule; see [Exemptions](#exemptions).
+The first three are hand-written thresholds — explainable, and the floor detection always
+falls back to. `ML_RISK_SCORE` is a learned model that catches what thresholds cannot; see
+[Machine learning](#machine-learning). Everything is configurable — see
+[Configuration](#configuration) — and every rule, the model included, can be
+[exempted](#exemptions) per subject.
 
 Three properties are worth calling out, because each is a bug in the obvious implementation:
 
@@ -189,6 +212,80 @@ staleness is bounded. Past `maxStaleness` conversion throws and those payments g
 dead-letter topic, because clearing or flagging a payment on last month's rate is a decision
 nobody can defend. A failing provider is retried once per interval, not once per payment.
 
+## Machine learning
+
+The model is a fourth signal beside the three rules, not a replacement for them. Rules catch
+what you can articulate and stay explainable; the model catches what you cannot. The rules
+remain the floor detection falls back to, and the model's own alerts carry their reasons, so
+nothing here is a black box an analyst has to trust blindly.
+
+The system starts with a hard constraint: **no labels**. There is no history of confirmed fraud
+to train a classifier on. That constraint shapes everything below — the model that ships works
+without labels, and a second loop exists precisely to produce them.
+
+### What ships today: an unsupervised, online scorer
+
+Every payment is scored against **its own account's learned baseline**, built one payment at a
+time in Flink state — exponentially weighted amount statistics, inter-arrival velocity, and
+novelty of the source IP and currency. No batch job, no labels, no external model. "This
+account has never behaved like this before" is a signal you can compute from the account's own
+stream, and it catches account-takeover and dormant-account reactivation, which fixed thresholds
+miss entirely.
+
+The scorer combines those features through an interpretable logistic function and emits an
+`ML_RISK_SCORE` alert when the risk clears the threshold. Two guards matter: below a warmup
+count an account has no baseline and is never scored (or every new customer's first payment
+would flag), and only deviations in the risky direction count (a payment far *smaller* than
+usual is not suspicious).
+
+### The supervised seam, for when labels exist
+
+`LogisticRegressionScorer` reads a trained model over the **same feature vector** the
+unsupervised scorer uses — one feature definition, so there is no training/serving skew — and is
+selected with `ML_MODEL=logistic ML_MODEL_FILE=...`. If the file is missing it falls back to the
+unsupervised scorer rather than taking detection down. Logistic regression on purpose: linear,
+so its per-feature contributions stay exact and explainable, and it retrains in seconds. Swap in
+gradient boosting or an ONNX-exported model behind the same `RiskScorer` interface once label
+volume justifies losing that explainability.
+
+### The label loop, which makes the supervised model possible
+
+```mermaid
+flowchart LR
+    alert["ML alert<br/>features stored in details"] --> analyst["Analyst reviews"]
+    analyst -->|"POST /api/v1/dispositions"| topic[["Kafka<br/>alert-dispositions"]]
+    topic --> table[("dispositions table")]
+    alert -.->|"features"| view["training_examples view"]
+    table -.->|"label"| view
+    view --> train["train_model.py"]
+    train -->|"model.properties"| model["logistic scorer"]
+    model -.-> alert
+```
+
+Each ML alert records its exact feature vector. An analyst judges the alert through the
+dispositions endpoint; the verdict becomes a label; the `training_examples` view joins the
+stored features to the label; `scripts/train_model.py` fits a model; the job loads it. The
+features the model trains on are byte-for-byte what the live scorer emitted, so the loop cannot
+drift out of sync with itself.
+
+To actually train once labels have accumulated:
+
+```bash
+docker compose exec -T postgres \
+  psql -U "$DB_USERNAME" -d "$DB_NAME" \
+  -c "\copy (SELECT * FROM training_examples) TO STDOUT CSV HEADER" > training.csv
+
+python3 scripts/train_model.py training.csv --out risk-model.properties
+# then run the job with ML_MODEL=logistic ML_MODEL_FILE=risk-model.properties
+```
+
+One honest caveat: only payments the scorer already alerted on get labeled, so the supervised
+model learns to rank *within its own alerts*, not across all traffic. That is the standard
+bootstrap for a fraud model starting from zero labels; broadening it means occasionally
+dispositioning a sample of un-alerted payments too. The script refuses to train on too few
+labels or a single class, because a model fit on a handful of examples is worse than the
+unsupervised scorer it would replace.
+
 ## Prerequisites
 
 - Docker and Docker Compose
@@ -217,7 +314,8 @@ docker compose up -d
 ```
 
 This brings up Zookeeper, Kafka, and Postgres, waits for each to pass a health check, and
-creates the `payments` (6 partitions) and `payments.dlq` (3 partitions) topics. Topics are
+creates the topics: `payments` (6 partitions), `payments.dlq`, `fraud-alerts`, and
+`alert-dispositions` (compacted, so the latest verdict per alert never ages out). Topics are
 created explicitly because auto-creation gives one partition, which caps the Flink job at
 parallelism 1 regardless of how it is configured.
 
@@ -315,6 +413,24 @@ Content-Type: application/json
 | `429 Too Many Requests` | Rate limited. |
 | `503 Service Unavailable` | **The payment was not recorded.** Retry with the same `transactionId`. |
 
+To label an alert (the ML loop), an analyst submits a verdict:
+
+```
+POST /api/v1/dispositions
+X-API-Key: <key>
+Content-Type: application/json
+
+{
+  "alertKey":  "ML_RISK_SCORE:9f3c...",
+  "verdict":   "CONFIRMED_FRAUD",        // or LEGITIMATE, or UNKNOWN
+  "reason":    "card testing pattern"
+}
+```
+
+Returns `202 RECORDED`; the authenticated client is stamped on as the analyst, so every label
+is attributable. The same validation and 503-on-not-recorded semantics as payments apply — a
+dropped label silently trains the model on an incomplete picture.
+
 API keys are configured as `clientId:secret` pairs. The client id is what rate limits are
 billed to, what appears in the logging MDC for every request, and what is stamped onto the
 payment as `sourceClientId` — so an alert can be traced back to the system that submitted it,
@@ -363,9 +479,14 @@ per-instance — a backstop against one runaway client, not a fleet-wide quota.
 | `--time.allowed-lateness-seconds` | `30` | Later than this and the payment is dead-lettered. |
 | `--checkpoint.interval-ms` / `--checkpoint.dir` | `10000` / `file:///tmp/flink-checkpoints` | Use durable storage in production. |
 | `--parallelism` | `2` | Do not exceed the `payments` partition count. |
-| `EXEMPT_ACCOUNTS` / `EXEMPT_IPS` | — | Exempt from every rule. |
+| `EXEMPT_ACCOUNTS` / `EXEMPT_IPS` | — | Exempt from every rule (including the model). |
 | `EXEMPT_AMOUNT_ACCOUNTS`, `EXEMPT_VELOCITY_ACCOUNTS`, `EXEMPT_IP_FANOUT_IPS` | — | Exempt from one rule. |
 | `ALERTS_PUBLISH_TO_KAFKA` | `true` | Also publish alerts to the `fraud-alerts` topic. |
+| `ML_ENABLED` | `true` | Run the risk scorer as a fourth signal. |
+| `ML_MODEL` / `ML_MODEL_FILE` | `unsupervised` / — | `logistic` loads a trained model file; missing file falls back to unsupervised. |
+| `ML_ALERT_THRESHOLD` | `0.5` | Risk score at or above which an `ML_RISK_SCORE` alert fires. |
+| `ML_WARMUP_PAYMENTS` / `ML_EWMA_ALPHA` | `5` / `0.2` | Payments before an account is scored; how fast its baseline adapts. |
+| `DISPOSITION_CAPTURE_ENABLED` | `true` | Consume `alert-dispositions` and write the label store. |
 
 ## Operational notes
 
@@ -408,10 +529,17 @@ docker compose exec kafka kafka-console-consumer \
   --bootstrap-server kafka:29092 --topic fraud-alerts --from-beginning --timeout-ms 5000
 ```
 
+**The model.** Every `ML_RISK_SCORE` alert carries its model id, score, feature vector, and
+per-feature contributions in `details`. When the alert rate shifts, that is enough to tell a
+retrained model from a change in traffic. Watch the score distribution and, once labels exist,
+precision measured against the dispositions — a model nobody is measuring is a rule with worse
+explainability. Retraining is a data task, not a deploy: export `training_examples`, run
+`scripts/train_model.py`, point `ML_MODEL_FILE` at the result.
+
 **Metrics.** The ingestion service exposes `/actuator/health`, `/actuator/metrics`, and
-`payments.published` / `payments.publish.failed` counters. The Flink job exposes standard
-runtime metrics; watch checkpoint duration, `numRecordsOutPerSecond` on the dead-letter sink,
-and the gap between `event_time` and `detected_at` in the alert table.
+`payments.published` / `payments.publish.failed` / `dispositions.recorded` counters. The Flink
+job exposes standard runtime metrics; watch checkpoint duration, `numRecordsOutPerSecond` on the
+dead-letter sink, and the gap between `event_time` and `detected_at` in the alert table.
 
 ## Tests
 
@@ -419,12 +547,18 @@ and the gap between `event_time` and `detected_at` in the alert table.
 mvn test
 ```
 
-- `payment-common` — currency conversion, including the JPY threshold case.
-- `payment-ingestion-service` — validation, event-time bounds, the publish-failure path,
-  API key comparison, and the rate limiter against a hand-wound clock.
-- `payment-processor` — each rule in isolation via Flink's operator test harnesses, plus
-  `FraudDetectionPipelineTest`, which runs the whole detection graph on a local Flink cluster
-  with real windows, watermarks, and state.
+- `payment-common` — currency conversion, including the JPY threshold case and the rate-refresh
+  and staleness behaviour.
+- `payment-ingestion-service` — validation, event-time bounds, the publish-failure path, API key
+  comparison and attribution, the rate limiter against a hand-wound clock, and the disposition
+  endpoint.
+- `payment-processor` — each rule in isolation via Flink's operator test harnesses; the ML core
+  end to end (online statistics, both scorers, feature extraction in a keyed harness, the
+  scoring rule); and two MiniCluster tests, `FraudDetectionPipelineTest` and `MlRiskPipelineTest`,
+  that run the detection graph and the ML branch on a local Flink cluster with real windows,
+  watermarks, and state.
+
+Over 170 tests in total.
 
 ## Known gaps
 
@@ -432,45 +566,25 @@ Deliberately out of scope, and worth knowing before this goes anywhere near real
 
 - **The default FX rates are still a static snapshot.** The provider interface, caching, and
   staleness handling are in place and tested; nobody has plugged in a rate vendor.
-- **There is no machine learning here.** Detection is three hand-written rules with
-  configurable thresholds — no model is trained, scored, or served anywhere in this repo. See
-  [Where a model would attach](#where-a-model-would-attach).
-- **Rules are static thresholds.** Exemptions exist, but there is no per-merchant or
-  per-segment tuning and no feedback loop from analyst dispositions.
+- **The supervised model has not been trained on real labels.** The whole loop — feature
+  storage, disposition capture, the training join, the training script, and model loading — is
+  built and tested, but until analysts actually disposition alerts, the unsupervised scorer is
+  what runs. That is correct, not a gap in the machinery: with zero labels there is nothing to
+  train, and the script refuses to pretend otherwise.
+- **ML features are computed in arrival order, not strictly by event time.** Feature extraction
+  folds each payment into the baseline as it arrives; under the small bounded out-of-orderness
+  the pipeline tolerates this is close enough, but it is not the point-in-time-exact
+  reconstruction a stricter training/serving guarantee would demand.
 - **Auth is a shared secret per client.** Attribution and per-client limits work, but there is
   no rotation workflow, expiry, or audit trail. Real deployments should authenticate at the
   gateway.
-- **Alerts are published, not acted on.** Nothing pages, assigns, or tracks disposition — the
-  `fraud-alerts` topic is the seam where that would attach.
+- **Alerts are published, not acted on.** The `fraud-alerts` topic and the disposition endpoint
+  are the seams a case-management UI would attach to; there is no UI here.
 - **No schema registry.** The shared `Payment` type stops producer and consumer drifting
   within this repo, but a third producer could still publish something unexpected — it would
   land in the DLQ rather than break the job, which is the next best thing.
 - **Single-broker, single-node infrastructure.** The compose stack is laptop-sized; production
   needs replication factor 3, `min.insync.replicas=2`, and durable checkpoint storage.
-
-## Where a model would attach
-
-Rules and models are complements, not alternatives: rules catch what you can articulate, a
-model catches what you cannot, and rules stay as the explainable floor and the fallback for
-when the model is unavailable. If one is added, the seam is the union point in the
-[detection flow](#detection-flow) — a scoring operator alongside the three rules, emitting the
-same `FraudAlert` through the same deduplicator and sinks, so idempotency, suppression, and
-routing come for free.
-
-What that needs, in rough order of difficulty:
-
-1. **Labels.** Confirmed fraud and confirmed legitimate outcomes, joined back to payments.
-   Chargebacks arrive weeks later, so the label set lags the traffic and the join is the real
-   engineering. Nothing in this repo captures dispositions today — that is the actual blocker,
-   and no amount of modelling work substitutes for it.
-2. **Features with a point-in-time guarantee.** The window aggregates the rules already compute
-   are reasonable features, but they must be reconstructed *as of the payment's event time*,
-   not as of now, or the model trains on information it will not have at serving time.
-3. **Serving.** Either a model embedded in the job for latency, or an async scoring service
-   with a strict timeout and a rules-only fallback path. Both need the model version recorded
-   on every alert.
-4. **Monitoring.** Score distribution drift, feature drift, and precision measured against the
-   labels from step 1 — a model nobody is measuring is a rule with worse explainability.
 
 Skipping straight to step 3 is the common failure. Without labels there is nothing to train
 and no way to know whether the model beats the thresholds already in place.

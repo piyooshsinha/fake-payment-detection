@@ -6,6 +6,8 @@ import com.fake.payment.processor.alerts.AlertDeduplicator;
 import com.fake.payment.processor.alerts.FraudAlertJdbcSink;
 import com.fake.payment.processor.alerts.FraudAlertKafkaSerializer;
 import com.fake.payment.processor.config.JobConfig;
+import com.fake.payment.processor.ml.FeatureExtractionFunction;
+import com.fake.payment.processor.ml.RiskScorers;
 import com.fake.payment.processor.model.FraudAlert;
 import com.fake.payment.processor.parse.ParsePaymentFunction;
 import com.fake.payment.processor.parse.PaymentToDeadLetterJson;
@@ -13,6 +15,7 @@ import com.fake.payment.processor.model.Rules;
 import com.fake.payment.processor.rules.AmountRule;
 import com.fake.payment.processor.rules.ExemptionPolicy;
 import com.fake.payment.processor.rules.IpFanoutRule;
+import com.fake.payment.processor.rules.RiskScoreRule;
 import com.fake.payment.processor.rules.VelocityRule;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.serialization.SimpleStringSchema;
@@ -107,6 +110,35 @@ public class FraudDetectionJob {
                     .name("fraud-alerts-kafka")
                     .uid("fraud-alerts-kafka-sink");
         }
+
+        if (config.dispositionCaptureEnabled()) {
+            captureDispositions(env, config);
+        }
+    }
+
+    /**
+     * The label loop, folded into the same job so the whole platform is one deployable: read
+     * analyst verdicts off Kafka and write them to the dispositions table, where the training
+     * join marries each to its alert's stored features. Independent of the detection graph — its
+     * own source, its own sink — so it is guarded by a flag and never interferes with detection.
+     */
+    private static void captureDispositions(StreamExecutionEnvironment env, JobConfig config) {
+        SingleOutputStreamOperator<com.fake.payment.common.Disposition> dispositions = env
+                .fromSource(buildDispositionSource(config), WatermarkStrategy.noWatermarks(),
+                        "dispositions-kafka")
+                .uid("dispositions-kafka-source")
+                .process(new com.fake.payment.processor.disposition.ParseDispositionFunction())
+                .name("parse-disposition")
+                .uid("parse-disposition");
+
+        dispositions.getSideOutput(com.fake.payment.processor.disposition.ParseDispositionFunction.DEAD_LETTER)
+                .sinkTo(buildDeadLetterSink(config))
+                .name("dead-letter-disposition")
+                .uid("dead-letter-disposition");
+
+        dispositions.addSink(com.fake.payment.processor.disposition.DispositionJdbcSink.create(config))
+                .name("dispositions-postgres")
+                .uid("dispositions-postgres-sink");
     }
 
     /**
@@ -197,11 +229,45 @@ public class FraudDetectionJob {
                     .uid("dead-letter-late");
         }
 
-        return amountAlerts.union(velocityAlerts, ipFanoutAlerts)
+        DataStream<FraudAlert> ruleAlerts = amountAlerts.union(velocityAlerts, ipFanoutAlerts);
+        DataStream<FraudAlert> allAlerts = config.mlEnabled()
+                ? ruleAlerts.union(mlRiskAlerts(payments, config, converter, exemptions))
+                : ruleAlerts;
+
+        return allAlerts
                 .keyBy(FraudAlert::suppressionKey)
                 .process(new AlertDeduplicator(config.alertStateTtl()))
                 .name("suppress-repeat-alerts")
                 .uid("suppress-repeat-alerts");
+    }
+
+    /**
+     * The ML branch. A fourth signal beside the three rules: every payment gets a risk score
+     * from the account's own learned baseline, and a score over the threshold becomes an alert
+     * that flows through the same deduplication and sinks as everything else.
+     *
+     * <p>Feature extraction is keyed by account (it needs per-account state); scoring is a
+     * stateless map after it, so the model can be swapped without touching state. Exempt
+     * accounts are filtered before the keyed operator so they accumulate no state — the same
+     * reason the velocity rule filters early.
+     */
+    private static DataStream<FraudAlert> mlRiskAlerts(DataStream<Payment> payments, JobConfig config,
+                                                       CurrencyConverter converter, ExemptionPolicy exemptions) {
+        return payments
+                .filter(payment -> !exemptions.isExempt(
+                        Rules.ML_RISK_SCORE, Rules.SUBJECT_ACCOUNT, payment.getAccountId()))
+                .name("filter-ml-exemptions")
+                .uid("filter-ml-exemptions")
+                .keyBy(Payment::getAccountId)
+                .process(new FeatureExtractionFunction(converter, config.mlEwmaAlpha(),
+                        config.mlWarmupPayments(), config.mlIpCap(), config.mlCurrencyCap(),
+                        config.mlStateTtl()))
+                .name("ml-feature-extraction")
+                .uid("ml-feature-extraction")
+                .process(new RiskScoreRule(RiskScorers.fromConfig(config), config.mlAlertThreshold(),
+                        exemptions, config.mlSuppression()))
+                .name("rule-ml-risk-score")
+                .uid("rule-ml-risk-score");
     }
 
     private static KafkaSource<String> buildSource(JobConfig config) {
@@ -215,6 +281,16 @@ public class FraudDetectionJob {
                 .setStartingOffsets(OffsetsInitializer.committedOffsets(OffsetResetStrategy.EARLIEST))
                 .setValueOnlyDeserializer(new SimpleStringSchema())
                 .setProperty("partition.discovery.interval.ms", "60000")
+                .build();
+    }
+
+    private static KafkaSource<String> buildDispositionSource(JobConfig config) {
+        return KafkaSource.<String>builder()
+                .setBootstrapServers(config.kafkaBootstrapServers())
+                .setTopics(config.dispositionsTopic())
+                .setGroupId(config.consumerGroupId() + "-dispositions")
+                .setStartingOffsets(OffsetsInitializer.committedOffsets(OffsetResetStrategy.EARLIEST))
+                .setValueOnlyDeserializer(new SimpleStringSchema())
                 .build();
     }
 
