@@ -97,6 +97,35 @@ send "timestamp far in the future"             400 \
 send "malformed JSON"                          400 '{not json'
 
 echo
+echo "== ML: an account diverging from its own baseline ================="
+# Build a stable baseline (small, steady payments), then a payment two orders of magnitude
+# larger — well under the amount rule's threshold, so only the model can catch it.
+for i in 1 2 3 4 5; do
+    send "acct-ml baseline ${i}/5"             202 \
+        '{"accountId":"acct-ml","amount":100.00,"currency":"USD","ipAddress":"192.168.5.5"}'
+done
+send "acct-ml anomaly (100x its norm)"         202 \
+    '{"accountId":"acct-ml","amount":9500.00,"currency":"USD","ipAddress":"192.168.5.5"}'
+
+echo
+echo "== ML loop: label an alert (disposition) =========================="
+# The label path. Posts to a different endpoint than the payments above, so it uses its own
+# call. Replace the alert key with a real one from fraud_alerts once the ML alert has landed;
+# this just proves the endpoint accepts and records a verdict.
+DISPOSITION_URL="${DISPOSITION_URL:-${API_URL%/payments}/dispositions}"
+disp_status=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "${DISPOSITION_URL}" \
+    -H 'Content-Type: application/json' \
+    -H "X-API-Key: ${API_KEY}" \
+    -d '{"alertKey":"ML_RISK_SCORE:demo-key","verdict":"CONFIRMED_FRAUD","reason":"smoke test"}')
+if [[ "${disp_status}" == "202" ]]; then
+    printf '  ok   %-58s 202\n' "record a CONFIRMED_FRAUD verdict"
+    pass=$((pass + 1))
+else
+    printf '  FAIL %-58s got %s\n' "record a CONFIRMED_FRAUD verdict" "${disp_status}"
+    fail=$((fail + 1))
+fi
+
+echo
 echo "== Authentication ================================================="
 unauth_status=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "${API_URL}" \
     -H 'Content-Type: application/json' \
@@ -122,6 +151,21 @@ cat <<'SQL'
   docker compose exec postgres psql -U "$DB_USERNAME" -d "$DB_NAME" -c "
     SELECT rule_id, subject_type, subject_id, trigger_value, trigger_unit, reason, event_time
     FROM fraud_alerts ORDER BY event_time DESC LIMIT 20;"
+SQL
+echo
+echo "The ML scorer alerts once an account has warmed up; look for its findings and their"
+echo "features (the model records why it fired):"
+echo
+cat <<'SQL'
+  docker compose exec postgres psql -U "$DB_USERNAME" -d "$DB_NAME" -c "
+    SELECT subject_id, trigger_value AS score, reason, details->'features'
+    FROM fraud_alerts WHERE rule_id = 'ML_RISK_SCORE' ORDER BY event_time DESC LIMIT 10;"
+SQL
+echo
+echo "Once analysts have labeled alerts, the labeled feature rows for training appear here:"
+echo
+cat <<'SQL'
+  docker compose exec postgres psql -U "$DB_USERNAME" -d "$DB_NAME" -c "SELECT * FROM training_examples LIMIT 10;"
 SQL
 echo
 echo "Anything the processor could not use is on the dead-letter topic:"

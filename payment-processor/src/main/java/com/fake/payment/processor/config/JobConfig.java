@@ -45,6 +45,22 @@ public final class JobConfig implements Serializable {
     private final Duration ipFanoutSlide;
     private final ExemptionPolicy exemptions;
 
+    // --- ML risk scoring ----------------------------------------------------
+    private final boolean mlEnabled;
+    private final String mlModel;
+    private final String mlModelFile;
+    private final double mlAlertThreshold;
+    private final long mlWarmupPayments;
+    private final double mlEwmaAlpha;
+    private final int mlIpCap;
+    private final int mlCurrencyCap;
+    private final Duration mlStateTtl;
+    private final Duration mlSuppression;
+
+    // --- disposition capture (the label loop) -------------------------------
+    private final boolean dispositionCaptureEnabled;
+    private final String dispositionsTopic;
+
     private final Duration maxOutOfOrderness;
     private final Duration allowedLateness;
     private final Duration alertStateTtl;
@@ -92,6 +108,23 @@ public final class JobConfig implements Serializable {
                         str(p, "rules.exempt.ip-fanout.ips", "EXEMPT_IP_FANOUT_IPS", ""))
                 .build();
 
+        this.mlEnabled = bool(p, "ml.enabled", "ML_ENABLED", true);
+        // "unsupervised" ships today with no labels; "logistic" loads a trained model file once
+        // the disposition loop has produced labels. Falls back to unsupervised if a logistic
+        // model is selected but no readable file is given (see RiskScorers).
+        this.mlModel = str(p, "ml.model", "ML_MODEL", "unsupervised").trim().toLowerCase(Locale.ROOT);
+        this.mlModelFile = str(p, "ml.model-file", "ML_MODEL_FILE", "");
+        this.mlAlertThreshold = dbl(p, "ml.alert-threshold", "ML_ALERT_THRESHOLD", 0.5);
+        this.mlWarmupPayments = longValue(p, "ml.warmup-payments", "ML_WARMUP_PAYMENTS", 5L);
+        this.mlEwmaAlpha = dbl(p, "ml.ewma-alpha", "ML_EWMA_ALPHA", 0.2);
+        this.mlIpCap = integer(p, "ml.ip-cap", "ML_IP_CAP", 128);
+        this.mlCurrencyCap = integer(p, "ml.currency-cap", "ML_CURRENCY_CAP", 8);
+        this.mlStateTtl = seconds(p, "ml.state-ttl-seconds", "ML_STATE_TTL_SECONDS", 2_592_000L); // 30 days
+        this.mlSuppression = seconds(p, "ml.suppression-seconds", "ML_SUPPRESSION_SECONDS", 300L);
+
+        this.dispositionCaptureEnabled = bool(p, "disposition.capture-enabled", "DISPOSITION_CAPTURE_ENABLED", true);
+        this.dispositionsTopic = str(p, "kafka.dispositions-topic", "KAFKA_DISPOSITIONS_TOPIC", Topics.ALERT_DISPOSITIONS);
+
         this.maxOutOfOrderness = seconds(p, "time.max-out-of-orderness-seconds", "MAX_OUT_OF_ORDERNESS_SECONDS", 5);
         this.allowedLateness = seconds(p, "time.allowed-lateness-seconds", "ALLOWED_LATENESS_SECONDS", 30);
         // How long the deduplicator remembers a subject. The per-alert suppression interval is
@@ -130,6 +163,20 @@ public final class JobConfig implements Serializable {
         if (parallelism < 1) {
             throw new IllegalArgumentException("parallelism must be at least 1");
         }
+        if (mlAlertThreshold <= 0.0 || mlAlertThreshold > 1.0) {
+            throw new IllegalArgumentException("ml.alert-threshold must be in (0, 1]");
+        }
+        if (mlEwmaAlpha <= 0.0 || mlEwmaAlpha > 1.0) {
+            throw new IllegalArgumentException("ml.ewma-alpha must be in (0, 1]");
+        }
+        if (mlWarmupPayments < 1) {
+            throw new IllegalArgumentException("ml.warmup-payments must be at least 1");
+        }
+        if (mlEnabled && "logistic".equals(mlModel) && mlModelFile.isBlank()) {
+            throw new IllegalArgumentException(
+                    "ml.model=logistic requires ml.model-file (ML_MODEL_FILE); train one via the "
+                            + "training_examples view, or use ml.model=unsupervised");
+        }
     }
 
     // --- resolution helpers --------------------------------------------------
@@ -157,6 +204,10 @@ public final class JobConfig implements Serializable {
 
     private static int integer(ParameterTool p, String key, String envVar, int defaultValue) {
         return Integer.parseInt(str(p, key, envVar, Integer.toString(defaultValue)).trim());
+    }
+
+    private static double dbl(ParameterTool p, String key, String envVar, double defaultValue) {
+        return Double.parseDouble(str(p, key, envVar, Double.toString(defaultValue)).trim());
     }
 
     private static long longValue(ParameterTool p, String key, String envVar, long defaultValue) {
@@ -249,6 +300,54 @@ public final class JobConfig implements Serializable {
         return exemptions;
     }
 
+    public boolean mlEnabled() {
+        return mlEnabled;
+    }
+
+    public String mlModel() {
+        return mlModel;
+    }
+
+    public String mlModelFile() {
+        return mlModelFile;
+    }
+
+    public double mlAlertThreshold() {
+        return mlAlertThreshold;
+    }
+
+    public long mlWarmupPayments() {
+        return mlWarmupPayments;
+    }
+
+    public double mlEwmaAlpha() {
+        return mlEwmaAlpha;
+    }
+
+    public int mlIpCap() {
+        return mlIpCap;
+    }
+
+    public int mlCurrencyCap() {
+        return mlCurrencyCap;
+    }
+
+    public Duration mlStateTtl() {
+        return mlStateTtl;
+    }
+
+    public Duration mlSuppression() {
+        return mlSuppression;
+    }
+
+    public boolean dispositionCaptureEnabled() {
+        return dispositionCaptureEnabled;
+    }
+
+    public String dispositionsTopic() {
+        return dispositionsTopic;
+    }
+
     public Duration maxOutOfOrderness() {
         return maxOutOfOrderness;
     }
@@ -273,6 +372,15 @@ public final class JobConfig implements Serializable {
         return parallelism;
     }
 
+    private String mlDescription() {
+        if (!mlEnabled) {
+            return "disabled";
+        }
+        String model = "logistic".equals(mlModel) ? "logistic(" + mlModelFile + ")" : "unsupervised";
+        return String.format(Locale.ROOT, "%s@%.2f warmup=%d alpha=%.2f", model, mlAlertThreshold,
+                mlWarmupPayments, mlEwmaAlpha);
+    }
+
     /** Never includes the password — this string reaches logs and the Flink UI. */
     @Override
     public String toString() {
@@ -280,13 +388,14 @@ public final class JobConfig implements Serializable {
                 "JobConfig{kafka=%s, topic=%s, dlq=%s, alerts=%s(publish=%s), group=%s, jdbcUrl=%s, jdbcUser=%s, "
                         + "amountThreshold=%s, velocity=%d/%ds slide %ds, ipFanout=%d/%ds slide %ds, "
                         + "outOfOrderness=%ds, lateness=%ds, alertStateTtl=%ds, checkpointMs=%d, parallelism=%d, "
-                        + "exemptions=%s}",
+                        + "ml=%s, dispositionCapture=%s, exemptions=%s}",
                 kafkaBootstrapServers, paymentsTopic, deadLetterTopic, alertsTopic, publishAlertsToKafka,
                 consumerGroupId, jdbcUrl, jdbcUsername,
                 amountThresholdBaseCurrency,
                 velocityMaxTransactions, velocityWindow.toSeconds(), velocitySlide.toSeconds(),
                 ipFanoutMaxAccounts, ipFanoutWindow.toSeconds(), ipFanoutSlide.toSeconds(),
                 maxOutOfOrderness.toSeconds(), allowedLateness.toSeconds(), alertStateTtl.toSeconds(),
-                checkpointIntervalMs, parallelism, exemptions);
+                checkpointIntervalMs, parallelism,
+                mlDescription(), dispositionCaptureEnabled, exemptions);
     }
 }
